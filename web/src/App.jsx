@@ -193,7 +193,7 @@ async function markReservationReturnedNoSale(reservationId,{reason,notes="",crea
   const r=snap.data();
   const now=new Date().toISOString();
   const hist={id:uid(),action:"RETORNOU_SEM_COMPRA",previousStatus:r.status,newStatus:"PERDIDA",justification:reason,createdBy,createdAt:now};
-  await setDoc(reservationRef(reservationId),{status:"PERDIDA",cancelledAt:now,cancellationReason:reason,notes:notes?`${r.notes||""}\n${notes}`.trim():r.notes,history:[...(r.history||[]),hist],updatedAt:now},{merge:true});
+  await setDoc(reservationRef(reservationId),{status:"PERDIDA",returnedAt:r.returnedAt||now,cancelledAt:now,cancellationReason:reason,notes:notes?`${r.notes||""}\n${notes}`.trim():r.notes,history:[...(r.history||[]),hist],updatedAt:now},{merge:true});
 }
 
 async function cancelOrLoseReservation(reservationId,{outcome,reason,notes="",createdBy}){
@@ -221,7 +221,7 @@ async function convertReservationFull(reservationId,{sellerName,storeId,saleRefe
   };
   const hist={id:uid(),action:"CONVERTIDA",previousStatus:r.status,newStatus:"CONVERTIDA",justification:"",createdBy,createdAt:now};
   await setDoc(reservationRef(reservationId),{
-    items, status:"CONVERTIDA", convertedTotal:(r.convertedTotal||0)+totalSaleValue, soldItemsQuantity:(r.soldItemsQuantity||0)+soldQty,
+    items, status:"CONVERTIDA", returnedAt:r.returnedAt||now, convertedTotal:(r.convertedTotal||0)+totalSaleValue, soldItemsQuantity:(r.soldItemsQuantity||0)+soldQty,
     conversions:[...(r.conversions||[]),conversion], history:[...(r.history||[]),hist], updatedAt:now,
   },{merge:true});
   return conversion;
@@ -253,11 +253,110 @@ async function convertReservationPartial(reservationId,{soldItems,sellerName,sto
   };
   const hist={id:uid(),action:allSold?"CONVERTIDA":"VENDA_PARCIAL",previousStatus:r.status,newStatus:allSold?"CONVERTIDA":"PARCIAL",justification:"",createdBy,createdAt:now};
   await setDoc(reservationRef(reservationId),{
-    items, status:allSold?"CONVERTIDA":"PARCIAL",
+    items, status:allSold?"CONVERTIDA":"PARCIAL", returnedAt:r.returnedAt||now,
     convertedTotal:(r.convertedTotal||0)+reservedItemsValue, soldItemsQuantity:(r.soldItemsQuantity||0)+reservedItemsQty,
     conversions:[...(r.conversions||[]),conversion], history:[...(r.history||[]),hist], updatedAt:now,
   },{merge:true});
   return conversion;
+}
+
+// Registro de retirada — a cliente voltou e levou a(s) peça(s) reservada(s). Marca o
+// retorno efetivo (base do indicador "retornos no prazo"); a venda em si continua sendo
+// registrada em "Converter em venda". Em reserva aberta, a situação vira "Cliente retornou".
+async function registerReservationPickup(reservationId,{at,pickedUpBy,notes="",createdBy}){
+  const snap=await getDoc(reservationRef(reservationId)); if(!snap.exists())return;
+  const r=snap.data();
+  const now=new Date().toISOString();
+  const when=at||now;
+  const pickup={id:uid(),at:when,pickedUpBy:(pickedUpBy||"").trim(),notes:(notes||"").trim(),createdBy,createdAt:now};
+  const reopen=["ATIVA","AGUARDANDO_RETORNO","VENCE_HOJE","VENCIDA"].includes(r.status);
+  const newStatus=reopen?"RETORNOU":r.status;
+  const hist={id:uid(),action:"RETIRADA",previousStatus:r.status,newStatus,justification:pickup.pickedUpBy?`Retirada por ${pickup.pickedUpBy}${pickup.notes?` — ${pickup.notes}`:""}`:pickup.notes,createdBy,createdAt:now};
+  await setDoc(reservationRef(reservationId),{pickups:[...(r.pickups||[]),pickup],returnedAt:r.returnedAt||when,status:newStatus,history:[...(r.history||[]),hist],updatedAt:now},{merge:true});
+}
+
+// Retorno efetivo da cliente (reservas antigas, sem returnedAt, usam o 1º evento de retorno).
+const getReturnedAt = (r) => r.returnedAt
+  || (r.pickups&&r.pickups[0]?.at)
+  || (r.conversions&&r.conversions[0]?.convertedAt)
+  || ((r.history||[]).find(h=>h.action==="RETORNOU_SEM_COMPRA")?.createdAt)
+  || null;
+// Prazo do retorno = o dia combinado inteiro (até 23:59).
+const returnDeadline = (r) => {const d=new Date(r.expectedReturnAt);d.setHours(23,59,59,999);return d;};
+// % de retornos feitos no prazo: considera quem já voltou + quem não voltou e já passou do dia
+// combinado (ou foi cancelada/perdida sem voltar). Ainda no prazo, sem retorno = "aguardando".
+const returnOnTimeStats = (list,now=new Date()) => {
+  const NON_LOSS=["Cadastro duplicado","Erro de cadastro"];
+  let returned=0,onTime=0,missed=0,pending=0;
+  list.filter(r=>r.expectedReturnAt&&!(r.status==="CANCELADA"&&NON_LOSS.includes(r.cancellationReason))).forEach(r=>{
+    const at=getReturnedAt(r);
+    if(at){returned++;if(new Date(at)<=returnDeadline(r))onTime++;}
+    else if(r.status==="CANCELADA"||r.status==="PERDIDA"||returnDeadline(r)<now)missed++;
+    else pending++;
+  });
+  const base=returned+missed;
+  return{returned,onTime,late:returned-onTime,missed,pending,base,pct:base?Math.round((onTime/base)*100):0};
+};
+
+// ── Exportação da lista diária de reservas (planilha CSV e PDF/impressão) ──
+// Lista do dia = reservas com retorno combinado naquela data (+ opcionalmente as ainda
+// em aberto de dias anteriores, que são as que precisam de contato).
+const dayKey = (d) => new Date(d).toLocaleDateString("sv-SE");
+const reservationsForDay = (list,day,includeOverdue,now=new Date()) => list.filter(r=>{
+  if(!r.expectedReturnAt)return false;
+  const k=dayKey(r.expectedReturnAt);
+  if(k===day)return true;
+  return includeOverdue&&k<day&&!getReturnedAt(r)&&RESERVATION_OPEN_STATUSES.includes(liveReservationStatus(r,now));
+}).sort((a,b)=>new Date(a.expectedReturnAt)-new Date(b.expectedReturnAt));
+
+const reservationExportRow = (r,now=new Date()) => {
+  const live=liveReservationStatus(r,now);
+  const ret=getReturnedAt(r);
+  const lastContact=(r.contacts||[]).slice(-1)[0];
+  const result=r.status==="CONVERTIDA"?"Convertida em venda":r.status==="PARCIAL"?"Venda parcial":r.status==="PERDIDA"?(r.cancellationReason||"Perdida"):r.status==="CANCELADA"?(r.cancellationReason||"Cancelada"):"";
+  const fmtDT=(iso)=>iso?`${fmtShort(iso)} ${fmtTime(iso)}`:"";
+  return{
+    Loja:r.storeName||"",Codigo:r.reservationCode||"",Cliente:r.customerName||"",Telefone:r.customerPhone||"",
+    Pecas:(r.items||[]).map(it=>`${it.reservedQuantity}x ${it.productName}${[it.sku,it.color,it.size].filter(Boolean).length?` (${[it.sku,it.color,it.size].filter(Boolean).join(" · ")})`:""}`).join("; "),
+    Valor:Number(r.estimatedTotal||0).toFixed(2).replace(".",","),
+    Retorno:fmtDT(r.expectedReturnAt),ValidaAte:fmtDT(r.expiresAt),
+    Responsavel:r.currentResponsibleName||"",Situacao:RESERVATION_STATUS[live]?.label||live,
+    UltimoContato:lastContact?`${fmtDT(lastContact.createdAt)} — ${CONTACT_TYPES.find(t=>t.id===lastContact.type)?.label||lastContact.type}`:"",
+    Retirada:fmtDT(ret),NoPrazo:ret?(new Date(ret)<=returnDeadline(r)?"Sim":"Não"):"",Resultado:result,
+  };
+};
+const RES_EXPORT_COLS=[["Loja","Loja"],["Codigo","Código"],["Cliente","Cliente"],["Telefone","Telefone"],["Pecas","Peça reservada"],["Valor","Valor (R$)"],["Retorno","Retorno combinado"],["ValidaAte","Válida até"],["Responsavel","Responsável"],["Situacao","Situação"],["UltimoContato","Último contato"],["Retirada","Retirada"],["NoPrazo","No prazo?"],["Resultado","Resultado"]];
+
+function exportReservationsCSV(list,filename){
+  const now=new Date();
+  const csvEsc=v=>`"${String(v??"").replace(/"/g,'""')}"`;
+  const rows=list.map(r=>reservationExportRow(r,now));
+  // BOM + separador ";" para o Excel em português abrir direto, com acentos corretos.
+  const csv="\uFEFF"+[RES_EXPORT_COLS.map(([,h])=>csvEsc(h)).join(";"),...rows.map(row=>RES_EXPORT_COLS.map(([k])=>csvEsc(row[k])).join(";"))].join("\r\n");
+  const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download=filename;document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);
+}
+
+function exportReservationsPDF(list,{title,subtitle}){
+  const now=new Date();
+  const esc=v=>String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const stores=[...new Set(list.map(r=>r.storeName||""))].sort((a,b)=>a.localeCompare(b));
+  const cols=RES_EXPORT_COLS.filter(([k])=>["Codigo","Cliente","Telefone","Pecas","Retorno","Responsavel","Situacao","Retirada","Resultado"].includes(k));
+  const sections=stores.map(st=>{
+    const rows=list.filter(r=>(r.storeName||"")===st).map(r=>reservationExportRow(r,now));
+    return `<h2>${esc(st)} <span>${rows.length} reserva${rows.length!==1?"s":""}</span></h2><table><thead><tr>${cols.map(([,h])=>`<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr>${cols.map(([k])=>`<td>${esc(row[k])}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  }).join("");
+  const html=`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>${esc(title)}</title><style>
+*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#2C2020;font-size:11px;margin:24px}
+h1{font-size:18px;margin:0 0 2px}p.sub{color:#9E7E78;margin:0 0 16px}
+h2{font-size:13px;margin:18px 0 6px;padding-bottom:4px;border-bottom:2px solid #F2B5C0}h2 span{font-weight:400;color:#9E7E78;font-size:11px}
+table{width:100%;border-collapse:collapse}th{text-align:left;font-size:9px;text-transform:uppercase;color:#9E7E78;border-bottom:1px solid #EDD9D3;padding:4px}
+td{padding:5px 4px;border-bottom:1px solid #F5EDE8;vertical-align:top}tr{page-break-inside:avoid}
+</style></head><body><h1>${esc(title)}</h1><p class="sub">${esc(subtitle)} · gerado em ${fmtShort(now.toISOString())} ${fmtTime(now.toISOString())}</p>${list.length?sections:"<p>Nenhuma reserva neste dia.</p>"}</body></html>`;
+  const w=window.open("","_blank");
+  if(w){w.document.write(html);w.document.close();setTimeout(()=>w.print(),800);}
 }
 
 const waMessage = (r) => {
@@ -944,14 +1043,16 @@ function StoreApp({store,onLogout}) {
   // para o efeito sempre reavaliar (corrida entre fila e carga das demandas).
   useEffect(()=>{
     if(!session?.startedAt||!demandsReady||!tplReady)return;
-    const synced=syncFixedDemands(demands,session.startedAt,store.name,fixedTpl,new Date());
+    const sellerEntries=(queue||[]).filter(p=>p.sells!==false&&p.entryTime).map(p=>p.entryTime).sort();
+    const openIso=(sellerEntries[0]&&new Date(sellerEntries[0])-new Date(session.startedAt)>60000)?sellerEntries[0]:session.startedAt;
+    const synced=syncFixedDemands(demands,openIso,store.name,fixedTpl,new Date());
     if(synced){
       setDemands(synced);
       setDoc(demandsRef(store.id),{items:synced,updatedAt:serverTimestamp()})
         .then(()=>setTaskErr(e=>e.write?{...e,write:false}:e))
         .catch(err=>{console.error("demands:",err);setTaskErr(e=>({...e,write:true}));});
     }
-  },[session?.startedAt,demandsReady,tplReady,demands,fixedTpl]);
+  },[session?.startedAt,demandsReady,tplReady,demands,fixedTpl,queue.length]);
 
   // Dia anterior não encerrado: a fila continua aberta com a data de ontem, então as
   // tarefas e prazos são os daquele dia e o checklist de hoje não nasce.
@@ -998,12 +1099,14 @@ function StoreApp({store,onLogout}) {
     setDemands(updated);await persistDemands(updated);setActiveTask(null);
   };
 
-  const aq=()=>[...queue].filter(p=>p.status!=="done").sort((a,b)=>{
+  const aq=()=>[...queue].filter(p=>p.status!=="done"&&p.sells!==false).sort((a,b)=>{
     if(a.status==="serving")return -1;if(b.status==="serving")return 1;
     if(a.status==="absent"&&b.status!=="absent")return 1;if(b.status==="absent"&&a.status!=="absent")return -1;
     return a.order-b.order;
   });
   const dq=()=>queue.filter(p=>p.status==="done");
+  // Equipe de apoio (ex.: escritório): registra ponto, mas não entra na fila de vez.
+  const sq=()=>queue.filter(p=>p.status!=="done"&&p.sells===false);
   const np=()=>aq().find(p=>p.status==="waiting");
   const tSvc=services.length,tSales=services.filter(s=>s.isSale).length;
   const conv=tSvc>0?Math.round((tSales/tSvc)*100):0;
@@ -1011,7 +1114,7 @@ function StoreApp({store,onLogout}) {
   const rosterAvail=()=>roster.filter(m=>!queue.some(p=>p.status!=="done"&&p.name===m.name));
   const addPerson=async()=>{
     const member=roster.find(m=>m.id===addPersonId);if(!member)return;
-    const nq=[...queue,{id:uid(),name:member.name,status:"waiting",entryTime:new Date().toISOString(),breaks:[],exitTime:null,order:queue.filter(p=>p.status!=="done").length}];
+    const nq=[...queue,{id:uid(),name:member.name,status:"waiting",entryTime:new Date().toISOString(),breaks:[],exitTime:null,order:queue.filter(p=>p.status!=="done").length,sells:member.sells!==false}];
     setQueue(nq);await persist(nq,null,session?.startedAt||new Date().toISOString());setAddPersonId("");setShowAdd(false);
   };
   const newCustomer=async()=>{
@@ -1114,6 +1217,11 @@ function StoreApp({store,onLogout}) {
   const submitRegistrarContato=async()=>{
     const r=liveResDetail();if(!r||!resActionState.type)return;
     await addReservationContact(r.id,{type:resActionState.type,notes:resActionState.notes||"",createdBy:currentSeller()});
+    closeResAction();
+  };
+  const submitRetirada=async()=>{
+    const r=liveResDetail();if(!r||!resActionState.at)return;
+    await registerReservationPickup(r.id,{at:new Date(resActionState.at).toISOString(),pickedUpBy:resActionState.pickedUpBy||"",notes:resActionState.notes||"",createdBy:currentSeller()});
     closeResAction();
   };
   const submitProrrogar=async()=>{
@@ -1230,13 +1338,13 @@ function StoreApp({store,onLogout}) {
           :<select value={addPersonId} onChange={e=>setAddPersonId(e.target.value)} autoFocus
               style={{display:"block",width:"100%",background:VI.cream,border:`1px solid ${VI.border}`,borderRadius:8,padding:"11px 14px",fontSize:14,fontFamily:"inherit",marginBottom:12,cursor:"pointer",color:addPersonId?VI.carvao:VI.muted}}>
               <option value="">Selecione a vendedora</option>
-              {rosterAvail().map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+              {rosterAvail().map(m=><option key={m.id} value={m.id}>{m.name}{m.sells===false?" (só ponto)":""}</option>)}
             </select>}
         <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={()=>setShowAdd(false)}>Cancelar</Btn><Btn variant="accent" disabled={!addPersonId} onClick={addPerson}>Iniciar o dia</Btn></div></Modal>}
     </AppShell>
   );
 
-  const aqArr=aq(),dqArr=dq(),npObj=np();
+  const aqArr=aq(),dqArr=dq(),npObj=np(),sqArr=sq();
 
   const taskGroups={
     atrasadas:demands.filter(d=>d.status==="ATRASADA"||d.status==="ESCALADA"),
@@ -1257,7 +1365,7 @@ function StoreApp({store,onLogout}) {
   if(view==="reservations")return(<ReservationsCentral
     reservations={resLive} search={resSearch} setSearch={setResSearch}
     statusFilter={resStatusFilter} setStatusFilter={setResStatusFilter}
-    onBack={()=>setView("queue")} onOpen={openResDetail} onNew={()=>openNewReservation(null)}/>);
+    onBack={()=>setView("queue")} onOpen={openResDetail} onNew={()=>openNewReservation(null)} storeName={store.name}/>);
 
   if(view==="newReservation")return(<NewReservationForm
     draft={resDraft} onChange={updateResDraft} onUpdateItem={updateResItem} onAddItem={addResItem} onRemoveItem={removeResItem}
@@ -1273,7 +1381,7 @@ function StoreApp({store,onLogout}) {
       actionModal={resActionModal} actionState={resActionState} openAction={openResAction} closeAction={closeResAction} setActionState={setResActionState}
       onRegistrarContato={submitRegistrarContato} onProrrogar={submitProrrogar} onRetornouSemCompra={submitRetornouSemCompra}
       onCancelar={()=>submitCancelarPerder("CANCELADA")} onPerder={()=>submitCancelarPerder("PERDIDA")}
-      onConverterIntegral={submitConverterIntegral} onVendaParcial={submitVendaParcial} storeName={store.name}/>);
+      onConverterIntegral={submitConverterIntegral} onVendaParcial={submitVendaParcial} onRegistrarRetirada={submitRetirada} storeName={store.name}/>);
   }
 
   const STORE_NAV=[
@@ -1340,6 +1448,7 @@ function StoreApp({store,onLogout}) {
         <div style={{display:"flex",flexDirection:"column",gap:6}}>
           {aqArr.map((p,i)=><PersonCard key={p.id} person={p} position={i+1} isNext={p.id===npObj?.id} onSkip={()=>skipTurn(p.id)} onAbsent={()=>toggleAbs(p.id)} onEnd={()=>setConfEnd(p.id)}/>)}
         </div>
+        {sqArr.length>0&&<><div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.06em",color:VI.muted,margin:"20px 0 8px"}}>Apoio — só ponto (fora da fila de vez)</div><div style={{display:"flex",flexDirection:"column",gap:6}}>{sqArr.map(p=><PersonCard key={p.id} person={p} onAbsent={()=>toggleAbs(p.id)} onEnd={()=>setConfEnd(p.id)}/>)}</div></>}
         {dqArr.length>0&&<><div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.06em",color:VI.border,margin:"20px 0 8px"}}>Expediente encerrado</div><div style={{display:"flex",flexDirection:"column",gap:6}}>{dqArr.map(p=><PersonCard key={p.id} person={p} done/>)}</div></>}
       </div>
     </>}
@@ -1361,18 +1470,18 @@ function StoreApp({store,onLogout}) {
       demands={demands} now={now} groups={taskGroups} progress={taskProgress}
       nextTask={nextTask} onOpenTask={openTask}/>}
 
-    {showAdd&&<Modal onClose={()=>setShowAdd(false)}><MIcon name="user"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>Registrar entrada</h2><p style={{color:VI.muted,fontSize:13,marginBottom:18}}>Adicionar à fila de atendimento</p>
+    {showAdd&&<Modal onClose={()=>setShowAdd(false)}><MIcon name="user"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>Registrar entrada</h2><p style={{color:VI.muted,fontSize:13,marginBottom:18}}>Adicionar à fila de atendimento ou registrar o ponto da equipe de apoio</p>
       {roster.length===0
         ?<p style={{color:VI.muted,fontSize:13,textAlign:"center",padding:"8px 0 18px"}}>Nenhuma vendedora cadastrada.<br/><span style={{fontSize:12,opacity:.7}}>Peça ao administrador para cadastrar a equipe desta loja.</span></p>
         :<>
           <select value={addPersonId} onChange={e=>setAddPersonId(e.target.value)} autoFocus
             style={{display:"block",width:"100%",background:VI.cream,border:`1px solid ${VI.border}`,borderRadius:8,padding:"11px 14px",fontSize:14,fontFamily:"inherit",marginBottom:12,cursor:"pointer",color:addPersonId?VI.carvao:VI.muted}}>
             <option value="">Selecione a vendedora</option>
-            {rosterAvail().map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+            {rosterAvail().map(m=><option key={m.id} value={m.id}>{m.name}{m.sells===false?" (só ponto)":""}</option>)}
           </select>
           {rosterAvail().length===0&&<p style={{color:VI.muted,fontSize:12,marginTop:-6,marginBottom:12}}>Todas as vendedoras cadastradas já estão na fila hoje.</p>}
         </>}
-      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={()=>setShowAdd(false)}>Cancelar</Btn><Btn variant="accent" disabled={!addPersonId} onClick={addPerson}>Entrar na fila</Btn></div></Modal>}
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={()=>setShowAdd(false)}>Cancelar</Btn><Btn variant="accent" disabled={!addPersonId} onClick={addPerson}>{roster.find(m=>m.id===addPersonId)?.sells===false?"Registrar ponto":"Entrar na fila"}</Btn></div></Modal>}
 
     {curSvc&&<Modal closeable={false}><MIcon name="bell"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>{step==="main"?"Resultado do atendimento":"Motivo da não venda"}</h2><p style={{color:VI.muted,fontSize:13,marginBottom:18}}>{curSvc.salespersonName} · {fmtTime(curSvc.startTime)}</p>
       {step==="main"&&<div style={{display:"flex",flexDirection:"column",gap:8}}>{MAIN_OUTCOMES.map(o=><button key={o.id} onClick={()=>o.id==="nao_vendeu"?setStep("sub"):finishSvc(o.id)} style={{background:o.isSale?VI.greenBg:VI.redBg,border:`1px solid ${o.color}44`,borderRadius:10,padding:"13px 16px",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"space-between",fontFamily:"inherit"}}><span style={{fontSize:14,color:VI.carvao,fontWeight:500}}>{o.label}</span><Icon name={o.isSale?"check":"x"} size={16} color={o.color}/></button>)}</div>}
@@ -1436,7 +1545,9 @@ function StoreApp({store,onLogout}) {
 
 function PersonCard({person:p,position,isNext,onSkip,onAbsent,onEnd,done}) {
   const cfg={
-    waiting:{bar:isNext?VI.terra:VI.border,badge:isNext?"Próxima":`${position}ª`,bg:isNext?`${VI.terra}18`:VI.surfaceAlt,col:isNext?VI.terra:VI.muted},
+    waiting:p.sells===false
+      ?{bar:VI.green,badge:"Presente",bg:VI.greenBg,col:VI.green}
+      :{bar:isNext?VI.terra:VI.border,badge:isNext?"Próxima":`${position}ª`,bg:isNext?`${VI.terra}18`:VI.surfaceAlt,col:isNext?VI.terra:VI.muted},
     serving:{bar:VI.green,badge:"Atendendo",bg:VI.greenBg,col:VI.green},
     absent: {bar:VI.gold, badge:"Ausente",  bg:VI.yellowBg,col:VI.yellow},
     done:   {bar:VI.border,badge:`Saiu ${fmtTime(p.exitTime)}`,bg:VI.surfaceAlt,col:VI.muted},
@@ -1451,7 +1562,7 @@ function PersonCard({person:p,position,isNext,onSkip,onAbsent,onEnd,done}) {
           </div>
           <div>
             <div style={{fontSize:14,fontWeight:500,color:VI.carvao,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{p.name}</div>
-            <div style={{fontSize:11,color:VI.muted,marginTop:1}}>Entrada {fmtTime(p.entryTime)}{p.breaks.length>0?` · ${p.breaks.length} pausa${p.breaks.length>1?"s":""}`:""}</div>
+            <div style={{fontSize:11,color:VI.muted,marginTop:1}}>Entrada {fmtTime(p.entryTime)}{p.breaks.length>0?` · ${p.breaks.length} pausa${p.breaks.length>1?"s":""}`:""}{p.sells===false?" · só ponto":""}</div>
           </div>
         </div>
         <div style={{display:"flex",alignItems:"center",gap:7,flexShrink:0}}>
@@ -1527,7 +1638,7 @@ function ReportView({services,queue,tSvc,tSales,conv,demands=[],onEdit}) {
                 <div style={{fontSize:11,color:VI.muted,marginTop:1}}>Entrada {fmtTime(p.entryTime)}{p.breaks.map((b,i)=>` · P${i+1}: ${fmtTime(b.start)}–${fmtTime(b.end)}`)}{p.exitTime&&` · Saída ${fmtTime(p.exitTime)}`}</div>
               </div>
             </div>
-            <div style={{textAlign:"right",fontSize:13}}><div style={{color:VI.carvao}}>{ps.length} atend.</div><div style={{color:VI.green,fontWeight:500}}>{pv} vendas</div></div>
+            {p.sells===false?<div style={{textAlign:"right",fontSize:12,color:VI.muted}}>só ponto</div>:<div style={{textAlign:"right",fontSize:13}}><div style={{color:VI.carvao}}>{ps.length} atend.</div><div style={{color:VI.green,fontWeight:500}}>{pv} vendas</div></div>}
           </div>
         );})}
     </RSection>
@@ -1635,8 +1746,13 @@ const maskPhoneDisplay=(phone,hide)=>{
   return `(${d.slice(0,2)}) ${d.slice(2,4)}***-**${d.slice(-2)}`;
 };
 
-function ReservationsCentral({reservations,search,setSearch,statusFilter,setStatusFilter,onBack,onOpen,onNew}){
+function ReservationsCentral({reservations,search,setSearch,statusFilter,setStatusFilter,onBack,onOpen,onNew,storeName=""}){
+  const [exportDay,setExportDay]=useState(()=>dayKey(new Date()));
+  const [incOverdue,setIncOverdue]=useState(true);
   const q=search.trim().toLowerCase();
+  const dayList=reservationsForDay(reservations,exportDay,incOverdue);
+  const onTimeStats=returnOnTimeStats(reservations);
+  const slug=(storeName||"loja").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"_");
   const filtered=reservations.filter(r=>{
     if(statusFilter&&r.liveStatus!==statusFilter)return false;
     if(!q)return true;
@@ -1656,6 +1772,21 @@ function ReservationsCentral({reservations,search,setSearch,statusFilter,setStat
         <Btn variant="accent" style={{display:"flex",alignItems:"center",gap:5}} onClick={onNew}><Icon name="plus" size={13} color="#fff"/>Nova reserva</Btn>
       </>}/>
     <div style={{padding:"14px 22px 0"}}>
+      <div style={{background:VI.surface,border:`1px solid ${VI.border}`,borderRadius:12,padding:"12px 14px",marginBottom:12}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap",marginBottom:8}}>
+          <span style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.06em",color:VI.muted}}>Lista do dia — retornos combinados</span>
+          <span style={{fontSize:11,color:VI.muted}}>{onTimeStats.base>0?`${onTimeStats.pct}% dos retornos no prazo (${onTimeStats.onTime}/${onTimeStats.base})`:"Sem retornos para medir ainda"}</span>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:10}}>
+          <input type="date" value={exportDay} onChange={e=>setExportDay(e.target.value)} style={{background:VI.cream,border:`1px solid ${VI.border}`,borderRadius:7,padding:"8px 10px",color:VI.carvao,fontSize:13,fontFamily:"inherit"}}/>
+          <label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,color:VI.muted,cursor:"pointer"}}><input type="checkbox" checked={incOverdue} onChange={e=>setIncOverdue(e.target.checked)}/>Incluir em aberto de dias anteriores</label>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+          <span style={{fontSize:12,color:VI.carvao,flex:1}}>{dayList.length} reserva{dayList.length!==1?"s":""} na lista</span>
+          <Btn variant="ghost" disabled={!dayList.length} style={{display:"flex",alignItems:"center",gap:5}} onClick={()=>exportReservationsCSV(dayList,`reservas_${slug}_${exportDay}.csv`)}><Icon name="list" size={12} color={VI.muted}/>Planilha (CSV)</Btn>
+          <Btn variant="ghost" disabled={!dayList.length} style={{display:"flex",alignItems:"center",gap:5}} onClick={()=>exportReservationsPDF(dayList,{title:`Reservas e retornos${storeName?` — ${storeName}`:""}`,subtitle:`Retornos de ${fmtShort(exportDay+"T12:00:00")}${incOverdue?" + em aberto de dias anteriores":""}`})}><Icon name="print" size={12} color={VI.muted}/>PDF</Btn>
+        </div>
+      </div>
       <Inp value={search} onChange={e=>setSearch(e.target.value)} placeholder="Buscar por cliente, telefone, código ou produto…" style={{marginBottom:10}}/>
       <div style={{display:"flex",flexWrap:"wrap",gap:7,marginBottom:14}}>
         {chips.map(ch=>{const sel=statusFilter===ch.val;return(
@@ -1679,9 +1810,10 @@ function ReservationsCentral({reservations,search,setSearch,statusFilter,setStat
           </div>
           <div style={{fontSize:12,color:VI.muted,marginBottom:6}}>{totalItems} peça{totalItems!==1?"s":""} · {(r.items||[]).map(it=>it.productName).slice(0,2).join(", ")}{(r.items||[]).length>2?"…":""}</div>
           <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:VI.muted}}>
-            <span>{r.currentResponsibleName} · criada {fmtShort(r.createdAt)}</span>
+            <span>{r.currentResponsibleName} · retorno {fmtShort(r.expectedReturnAt)} {fmtTime(r.expectedReturnAt)}</span>
             <span style={{fontWeight:600,color:VI.carvao}}>R$ {r.estimatedTotal.toFixed(2)}</span>
           </div>
+          {getReturnedAt(r)&&<div style={{fontSize:11,marginTop:4,color:new Date(getReturnedAt(r))<=returnDeadline(r)?VI.green:VI.yellow}}>Retirada/retorno em {fmtShort(getReturnedAt(r))} {fmtTime(getReturnedAt(r))} · {new Date(getReturnedAt(r))<=returnDeadline(r)?"no prazo":"fora do prazo"}</div>}
         </div>);
       })}
     </div>
@@ -1785,7 +1917,7 @@ function NewReservationForm({draft,onChange,onUpdateItem,onAddItem,onRemoveItem,
 }
 
 function ReservationDetail({reservation:r,roster,now,onBack,actionModal,actionState,openAction,closeAction,setActionState,
-  onRegistrarContato,onProrrogar,onRetornouSemCompra,onCancelar,onPerder,onConverterIntegral,onVendaParcial,storeName}){
+  onRegistrarContato,onProrrogar,onRetornouSemCompra,onCancelar,onPerder,onConverterIntegral,onVendaParcial,onRegistrarRetirada,storeName}){
   const liveStatus=liveReservationStatus(r,now);
   const isOpen=RESERVATION_OPEN_STATUSES.includes(liveStatus);
   const isFinal=["CONVERTIDA","CANCELADA","PERDIDA"].includes(r.status);
@@ -1834,8 +1966,18 @@ function ReservationDetail({reservation:r,roster,now,onBack,actionModal,actionSt
         <div style={{fontSize:12,color:VI.muted}}>Criada em {fmtShort(r.createdAt)} {fmtTime(r.createdAt)}</div>
         <div style={{fontSize:12,color:VI.muted}}>Retorno previsto: {fmtShort(r.expectedReturnAt)} {fmtTime(r.expectedReturnAt)}</div>
         <div style={{fontSize:12,color:VI.muted}}>Válida até: {fmtShort(r.expiresAt)} {fmtTime(r.expiresAt)}</div>
+        {getReturnedAt(r)&&<div style={{fontSize:12,marginTop:4,fontWeight:600,color:new Date(getReturnedAt(r))<=returnDeadline(r)?VI.green:VI.yellow}}>Retorno efetivo: {fmtShort(getReturnedAt(r))} {fmtTime(getReturnedAt(r))} · {new Date(getReturnedAt(r))<=returnDeadline(r)?"dentro do prazo combinado":"fora do prazo combinado"}</div>}
         {r.notes&&<div style={{fontSize:12,color:VI.muted,marginTop:6,whiteSpace:"pre-wrap"}}>Obs: {r.notes}</div>}
       </RSection>
+
+      {(r.pickups||[]).length>0&&<RSection title="Retiradas registradas">
+        {r.pickups.slice().reverse().map(p=>(
+          <div key={p.id} style={{fontSize:12,color:VI.muted,borderBottom:`1px solid ${VI.border}`,paddingBottom:6,marginBottom:6}}>
+            <strong style={{color:VI.carvao}}>{fmtShort(p.at)} {fmtTime(p.at)}</strong>{p.pickedUpBy&&` · retirada por ${p.pickedUpBy}`} · registrado por {p.createdBy}
+            {p.notes&&<div>{p.notes}</div>}
+          </div>
+        ))}
+      </RSection>}
 
       {(r.contacts||[]).length>0&&<RSection title="Contatos registrados">
         {r.contacts.slice().reverse().map(c=>(
@@ -1860,6 +2002,7 @@ function ReservationDetail({reservation:r,roster,now,onBack,actionModal,actionSt
           <Btn variant="ghost" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={()=>{navigator.clipboard?.writeText(waMessage(r));}}><Icon name="copy" size={12} color={VI.muted}/>Copiar msg.</Btn>
           <Btn variant="ghost" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={()=>openAction("contato",{type:"",notes:""})}><Icon name="phone" size={12} color={VI.muted}/>Registrar contato</Btn>
         </div>
+        <Btn variant="ghost" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={()=>openAction("pickup",{at:new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16),pickedUpBy:r.customerName,notes:""})}><Icon name="package" size={12} color={VI.muted}/>Registrar retirada</Btn>
         <Btn variant="ghost" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={()=>openAction("extend",{newExpiresAt:r.expiresAt?.slice(0,16),justification:""})}><Icon name="clock" size={12} color={VI.muted}/>Alterar data de validade</Btn>
         {!hasPartialAlready&&<Btn variant="success" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={()=>openAction("convert",{sellerName:r.currentResponsibleName,saleReference:"",notes:""})}><Icon name="check" size={13} color="#fff"/>Converter em venda (tudo)</Btn>}
         <Btn variant="dark" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:5}} onClick={openPartial}><Icon name="package" size={13} color={VI.cream}/>Venda parcial</Btn>
@@ -1877,6 +2020,15 @@ function ReservationDetail({reservation:r,roster,now,onBack,actionModal,actionSt
       </div>
       <Inp value={actionState.notes||""} onChange={e=>setActionState(s=>({...s,notes:e.target.value}))} placeholder="Observação (opcional)"/>
       <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={closeAction}>Cancelar</Btn><Btn variant="accent" disabled={!actionState.type} onClick={onRegistrarContato}>Salvar contato</Btn></div>
+    </Modal>}
+
+    {actionModal==="pickup"&&<Modal onClose={closeAction}><MIcon name="package"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>Registrar retirada</h2>
+      <p style={{color:VI.muted,fontSize:13,marginBottom:14}}>A cliente voltou e levou a peça reservada. A venda continua sendo registrada em "Converter em venda".</p>
+      <div style={{fontSize:11,color:VI.muted,marginBottom:5,textTransform:"uppercase",letterSpacing:"0.05em"}}>Data e hora da retirada</div>
+      <input type="datetime-local" value={actionState.at||""} onChange={e=>setActionState(s=>({...s,at:e.target.value}))} style={{width:"100%",background:VI.cream,border:`1px solid ${VI.border}`,borderRadius:8,padding:"11px 14px",color:VI.carvao,fontSize:14,fontFamily:"inherit",marginBottom:12,outline:"none",boxSizing:"border-box"}}/>
+      <Inp value={actionState.pickedUpBy||""} onChange={e=>setActionState(s=>({...s,pickedUpBy:e.target.value}))} placeholder="Retirada por (cliente ou outra pessoa)"/>
+      <Inp value={actionState.notes||""} onChange={e=>setActionState(s=>({...s,notes:e.target.value}))} placeholder="Observação (opcional)"/>
+      <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={closeAction}>Cancelar</Btn><Btn variant="accent" disabled={!actionState.at} onClick={onRegistrarRetirada}>Salvar retirada</Btn></div>
     </Modal>}
 
     {actionModal==="extend"&&<Modal onClose={closeAction}><MIcon name="clock"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:14}}>Alterar data de validade</h2>
@@ -1969,6 +2121,7 @@ function AdminDashboard({onLogout}) {
   const [saving,setSaving]=useState(false);
   const [now,setNow]=useState(new Date());
   const [teamStore,setTeamStore]=useState(null);
+  const [newMemberSells,setNewMemberSells]=useState(true);
   const [newMemberName,setNewMemberName]=useState("");
   const [reservations,setReservations]=useState([]);
   const [logistics,setLogistics]=useState([]);
@@ -2153,6 +2306,7 @@ function AdminDashboard({onLogout}) {
       conversaoValor:resConversaoValor,
       valorReservado:resValorReservado,
       valorVendido:resValorVendido,
+      retornos:returnOnTimeStats(resInRange,new Date()),
       sortedLossReasons:Object.entries(resLossReasonMap).sort((a,b)=>b[1]-a[1]),
       sortedCancelReasons:Object.entries(resCancelReasonMap).sort((a,b)=>b[1]-a[1]),
     };
@@ -2184,9 +2338,14 @@ function AdminDashboard({onLogout}) {
     const name=newMemberName.trim();if(!name||!teamStore)return;
     const roster=teamStore.roster||[];
     if(roster.some(m=>m.name.toLowerCase()===name.toLowerCase()))return; // já cadastrada
-    const nr=[...roster,{id:uid(),name}];
+    const nr=[...roster,{id:uid(),name,sells:newMemberSells}];
     await setDoc(storeRef(teamStore.id),{roster:nr},{merge:true});
-    setNewMemberName("");
+    setNewMemberName("");setNewMemberSells(true);
+  };
+  const toggleSells=async(id)=>{
+    if(!teamStore)return;
+    const nr=(teamStore.roster||[]).map(m=>m.id===id?{...m,sells:m.sells===false}:m);
+    await setDoc(storeRef(teamStore.id),{roster:nr},{merge:true});
   };
   const removeMember=async(id)=>{
     if(!teamStore)return;
@@ -2448,11 +2607,12 @@ function AdminDashboard({onLogout}) {
             <div style={{fontSize:10,color:VI.muted,textTransform:"uppercase",letterSpacing:"0.06em",fontWeight:600}}>Reservas</div>
             <div style={{fontSize:11,color:VI.muted}}>{dData.resData.total} criada{dData.resData.total!==1?"s":""} no período</div>
           </div>
-          <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:14}}>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:10,marginBottom:14}}>
             {[
               {n:`${dData.resData.taxaConversao}%`,l:"Taxa de conversão",c:dData.resData.taxaConversao>=50?VI.green:dData.resData.taxaConversao>=25?VI.yellow:VI.red},
               {n:`${dData.resData.conversaoIntegral}%`,l:"Conversão integral",c:VI.carvao},
               {n:`${dData.resData.conversaoValor}%`,l:"Conversão por valor",c:VI.carvao},
+              {n:dData.resData.retornos.base>0?`${dData.resData.retornos.pct}%`:"—",l:`Retornos no prazo${dData.resData.retornos.base>0?` (${dData.resData.retornos.onTime}/${dData.resData.retornos.base})`:""}`,c:dData.resData.retornos.pct>=70?VI.green:dData.resData.retornos.pct>=40?VI.yellow:VI.red},
             ].map((k,i)=>(
               <div key={i} style={{textAlign:"center"}}>
                 <div style={{fontSize:20,fontWeight:700,color:k.c,letterSpacing:"-0.02em",lineHeight:1}}>{k.n}</div>
@@ -2689,15 +2849,25 @@ function AdminDashboard({onLogout}) {
           <Icon name="plus" size={13} color="#fff"/>Adicionar
         </Btn>
       </div>
+      <label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,color:VI.carvao,marginBottom:14,cursor:"pointer"}}>
+        <input type="checkbox" checked={newMemberSells} onChange={e=>setNewMemberSells(e.target.checked)}/>
+        Atende vendas (entra na fila de vez). Desmarque para quem só registra ponto.
+      </label>
       <div style={{maxHeight:280,overflowY:"auto"}}>
         {(teamStore.roster||[]).length===0&&<p style={{color:VI.muted,fontSize:13,textAlign:"center",padding:"10px 0"}}>Nenhuma vendedora cadastrada</p>}
         {(teamStore.roster||[]).map(m=>(
           <div key={m.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"9px 0",borderBottom:`1px solid ${VI.border}`}}>
-            <span style={{fontSize:14,color:VI.carvao}}>{m.name}</span>
+            <span style={{fontSize:14,color:VI.carvao}}>{m.name}{m.sells===false&&<span style={{marginLeft:8,fontSize:10,background:VI.border,color:VI.muted,borderRadius:10,padding:"2px 7px"}}>só ponto</span>}</span>
+            <span style={{display:"flex",gap:6,alignItems:"center"}}>
+            <button onClick={()=>toggleSells(m.id)} title="Ativar ou desativar atendimento de vendas"
+              style={{background:m.sells===false?"none":VI.carvao,border:`1px solid ${VI.border}`,borderRadius:6,padding:"4px 9px",color:m.sells===false?VI.muted:"#fff",fontSize:11,cursor:"pointer",fontFamily:"inherit"}}>
+              Vendas: {m.sells===false?"Não":"Sim"}
+            </button>
             <button onClick={()=>removeMember(m.id)}
               style={{background:"none",border:`1px solid ${VI.border}`,borderRadius:6,padding:"4px 9px",color:VI.red,fontSize:11,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",gap:4}}>
               <Icon name="x" size={10} color={VI.red}/>Remover
             </button>
+            </span>
           </div>
         ))}
       </div>
@@ -2838,6 +3008,8 @@ function SupervisaoDashboard({onLogout}) {
   const storeIds=stores.map(s=>s.id);
   const resLive=reservations.filter(r=>storeIds.includes(r.storeId)).map(r=>({...r,liveStatus:liveReservationStatus(r,now)}));
   const resTodayConverted=resLive.filter(r=>(r.status==="CONVERTIDA"||r.status==="PARCIAL")&&r.updatedAt&&new Date(r.updatedAt).toDateString()===now.toDateString());
+  const resDayList=reservationsForDay(resLive,dayKey(now),true,now);
+  const ret30=returnOnTimeStats(resLive.filter(r=>r.createdAt&&new Date(r.createdAt)>=new Date(Date.now()-30*86400000)),now);
   const resSummary={
     ativas:resLive.filter(r=>RESERVATION_OPEN_STATUSES.includes(r.liveStatus)).length,
     venceHoje:resLive.filter(r=>r.liveStatus==="VENCE_HOJE").length,
@@ -3142,6 +3314,13 @@ function SupervisaoDashboard({onLogout}) {
                   <div style={{fontSize:8,color:VI.muted,textTransform:"uppercase",marginTop:4}}>{s.label}</div>
                 </div>
               ))}
+            </div>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,flexWrap:"wrap",marginTop:12,paddingTop:10,borderTop:`1px solid ${VI.border}`}}>
+              <span style={{fontSize:11,color:VI.muted}}>Retornos no prazo (30 dias): <strong style={{color:VI.carvao}}>{ret30.base>0?`${ret30.pct}% (${ret30.onTime}/${ret30.base})`:"—"}</strong></span>
+              <div style={{display:"flex",gap:6}}>
+                <Btn variant="sm" disabled={!resDayList.length} onClick={()=>exportReservationsCSV(resDayList,`reservas_hoje_${dayKey(now)}.csv`)}>Planilha do dia</Btn>
+                <Btn variant="sm" disabled={!resDayList.length} onClick={()=>exportReservationsPDF(resDayList,{title:"Reservas e retornos — todas as lojas",subtitle:`Retornos de hoje (${fmtShort(now.toISOString())}) + em aberto de dias anteriores`})}>PDF</Btn>
+              </div>
             </div>
           </div>
         </div>
@@ -3587,8 +3766,8 @@ ${(pk&&pk[1]>0)||best?`<div class="k2">
   <td class="tn">${p.name}${p.pS===mSS&&mSS>0?" <span class='badge'>★</span>":""}</td>
   <td class="td">${fmtTime(p.entryTime)}</td><td class="td">${p.exitTime?fmtTime(p.exitTime):"—"}</td>
   <td class="td">${p.wS}</td><td class="td">${p.bS}</td>
-  <td class="tc" style="font-weight:600">${p.ps.length}</td><td class="tc tg">${p.pS}</td>
-  <td><div class="bar-wrap"><div class="bar-track">${bar(p.pC,100,cc(p.pC))}</div><span class="bar-lbl" style="color:${cc(p.pC)}">${p.pC}%</span></div></td>
+  <td class="tc" style="font-weight:600">${p.sells===false?"—":p.ps.length}</td><td class="tc tg">${p.sells===false?"—":p.pS}</td>
+  <td>${p.sells===false?`<span class="td">só ponto</span>`:`<div class="bar-wrap"><div class="bar-track">${bar(p.pC,100,cc(p.pC))}</div><span class="bar-lbl" style="color:${cc(p.pC)}">${p.pC}%</span></div>`}</td>
 </tr>`).join("")}</tbody></table></div>
 
 ${demands.length>0?`<div class="sec nb"><div class="sec-t">Tarefas do Dia</div>
