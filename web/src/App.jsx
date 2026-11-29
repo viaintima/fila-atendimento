@@ -90,7 +90,7 @@ async function flushOutbox(){
     const cfg=integCfg();
     while(_outbox.length){
       const it=_outbox[0];
-      const url=it.kind==="reservas"?cfg.WEBHOOK_RESERVAS:cfg.WEBHOOK_SEM_TAMANHO;
+      const url=it.kind==="semtamanho"?cfg.WEBHOOK_SEM_TAMANHO:cfg.WEBHOOK_RESERVAS;
       if(!url||!cfg.WEBHOOK_TOKEN)break; // não configurado: mantém na fila
       let ok=false;
       try{
@@ -1207,6 +1207,8 @@ function StoreApp({store,onLogout}) {
     await setDoc(histDayRef(store.id,uid()),{startedAt:session?.startedAt||new Date().toISOString(),closedAt,queue:closedQueue,services,demands});
     await setDoc(sessionRef(store.id),{startedAt:null,queue:[],services:[],updatedAt:serverTimestamp()});
     await setDoc(demandsRef(store.id),{items:[],updatedAt:serverTimestamp()});
+    // avisa a planilha: ao encerrar o expediente ela é salva (cópia) na pasta do Drive
+    enqueueSync("fechamento",`${store.id}-${ymdLocal(new Date())}`,{acao:"fechar_dia",loja:store.name,data:ymdLocal(new Date()),data_hora:ymdhmLocal(new Date())});
     setSession(null);setQueue([]);setServices([]);setConfClose(false);setView("queue");setCurSvc(null);setDemands([]);
   };
 
@@ -2379,6 +2381,8 @@ function AdminDashboard({onLogout}) {
   const [pTo,setPTo]=useState("");
   const [pResult,setPResult]=useState(null);
   const [pBusy,setPBusy]=useState(false);
+  const [pZipBusy,setPZipBusy]=useState(false);
+  const [pZipMsg,setPZipMsg]=useState("");
   const [editDay,setEditDay]=useState(null);
   const [editEntry,setEditEntry]=useState("");
   const [editExit,setEditExit]=useState("");
@@ -2419,6 +2423,15 @@ function AdminDashboard({onLogout}) {
   useEffect(()=>{if(tab==="history"||tab==="dashboard"||tab==="ponto")loadHist();},[tab,loadHist]);
 
   const pRoster=stores.find(s=>s.id===pStoreId)?.roster||[];
+  const runPontoZip=async()=>{
+    if(!pFrom||!pTo||pZipBusy)return;
+    setPZipBusy(true);setPZipMsg("Gerando PDFs…");
+    try{
+      const n=await exportAllPontoZip({stores,allHist,sessions,fromStr:pFrom,toStr:pTo,onProgress:c=>setPZipMsg(`Gerando PDFs… ${c}`)});
+      setPZipMsg(n?`${n} PDF${n>1?"s":""} no ZIP baixado.`:"Nenhum registro de ponto no período.");
+    }catch(e){setPZipMsg("Não foi possível gerar (verifique a conexão com a internet).");}
+    finally{setPZipBusy(false);}
+  };
   const runPonto=()=>{
     if(!pStoreId||!pName||!pFrom||!pTo)return;
     setPBusy(true);
@@ -3018,6 +3031,10 @@ function AdminDashboard({onLogout}) {
         <Btn variant="accent" style={{width:"100%",display:"flex",alignItems:"center",justifyContent:"center",gap:7}} disabled={!pStoreId||!pName||!pFrom||!pTo||pBusy} onClick={runPonto}>
           <Icon name="clock" size={13} color="#fff"/>{pBusy?"Buscando…":"Buscar ponto"}
         </Btn>
+        <Btn variant="ghost" style={{width:"100%",display:"flex",alignItems:"center",justifyContent:"center",gap:7,marginTop:8}} disabled={!pFrom||!pTo||pZipBusy} onClick={runPontoZip}>
+          <Icon name="print" size={13} color={VI.muted}/>{pZipBusy?"Gerando…":"Exportar todas as vendedoras (1 PDF cada)"}
+        </Btn>
+        <div style={{fontSize:11,color:VI.muted,marginTop:6}}>Usa o período selecionado acima, todas as lojas. Baixa um ZIP com um PDF por vendedora (escala de entrada, pausas e saída por dia).{pZipMsg?` ${pZipMsg}`:""}</div>
       </div>
 
       {pResult&&<div style={{background:VI.surface,border:`1px solid ${VI.border}`,borderRadius:12,padding:18}}>
@@ -4072,6 +4089,108 @@ ${services.length===0?'<p style="color:#9E7E78">Nenhum atendimento.</p>'
 
   const w=window.open("","_blank");
   if(w){w.document.write(html);w.document.close();setTimeout(()=>w.print(),800);}
+}
+
+
+// ── Exportação em lote da folha de ponto: 1 PDF por vendedora, num único ZIP ──
+// jsPDF e JSZip são carregados do cdnjs só quando o botão é usado.
+const _loadScript=src=>new Promise((res,rej)=>{
+  if(document.querySelector(`script[src="${src}"]`))return res();
+  const el=document.createElement("script");el.src=src;el.onload=res;el.onerror=()=>rej(new Error("Falha ao carregar "+src));document.head.appendChild(el);
+});
+function pontoDaysFor(dayList,name,from,to){
+  const days=[];
+  dayList.forEach(day=>{
+    if(!day.startedAt)return;
+    const dd=new Date(day.startedAt);if(dd<from||dd>to)return;
+    const p=(day.queue||[]).find(q=>q.name===name);
+    if(!p||!p.entryTime)return;
+    const en=p.exitTime?new Date(p.exitTime):new Date();
+    const tM=en-new Date(p.entryTime);
+    const bM=(p.breaks||[]).reduce((a,b)=>{const bE=b.end?new Date(b.end):new Date();return a+(bE-new Date(b.start));},0);
+    days.push({date:day.startedAt,entryTime:p.entryTime,exitTime:p.exitTime,breaks:p.breaks||[],workedMin:Math.round(Math.max(0,tM-bM)/60000)});
+  });
+  days.sort((a,b)=>new Date(a.date)-new Date(b.date));
+  return days;
+}
+function buildPontoPdf(jsPDF,storeName,personName,from,to,days){
+  const doc=new jsPDF({unit:"mm",format:"a4"});
+  const W=210,M=16,fD=d=>d.toLocaleDateString("pt-BR");
+  const wH=m=>Math.floor(m/60)>0?`${Math.floor(m/60)}h ${String(m%60).padStart(2,"0")}m`:`${m}m`;
+  const total=days.reduce((a,d)=>a+d.workedMin,0);
+  const head=()=>{
+    doc.setTextColor(181,112,106);doc.setFont("helvetica","normal");doc.setFontSize(10);doc.text("VIA ÍNTIMA",M,18);
+    doc.setTextColor(44,32,32);doc.setFont("helvetica","bold");doc.setFontSize(17);doc.text("Folha de Ponto",M,26);
+    doc.setFontSize(12);doc.text(personName,W-M,18,{align:"right"});
+    doc.setFont("helvetica","normal");doc.setFontSize(9);doc.setTextColor(158,126,120);
+    doc.text(storeName,W-M,23,{align:"right"});doc.text(`${fD(from)} a ${fD(to)}`,W-M,28,{align:"right"});
+    doc.setDrawColor(242,181,192);doc.setLineWidth(0.6);doc.line(M,31,W-M,31);
+  };
+  const cols=[["Data",M],["Entrada",M+52],["Pausas",M+78],["Saída",M+130],["Horas",W-M]];
+  const thead=y=>{
+    doc.setFont("helvetica","bold");doc.setFontSize(8);doc.setTextColor(158,126,120);
+    cols.forEach(([t,x],i)=>doc.text(t.toUpperCase(),x,y,{align:i===4?"right":"left"}));
+    doc.setDrawColor(237,217,211);doc.setLineWidth(0.2);doc.line(M,y+2,W-M,y+2);
+  };
+  head();
+  // resumo
+  doc.setTextColor(44,32,32);doc.setFont("helvetica","bold");doc.setFontSize(11);
+  doc.text(`${days.length} dia${days.length!==1?"s":""} registrado${days.length!==1?"s":""}`,M,41);
+  doc.text(`Total: ${wH(total)}`,W-M,41,{align:"right"});
+  let y=52;thead(y);y+=8;
+  doc.setFont("helvetica","normal");doc.setFontSize(9);
+  if(days.length===0){doc.setTextColor(158,126,120);doc.text("Nenhum registro de ponto no período.",M,y);}
+  days.forEach(d=>{
+    if(y>270){doc.addPage();head();y=44;thead(y);y+=8;doc.setFont("helvetica","normal");doc.setFontSize(9);}
+    const wd=new Date(d.date).toLocaleDateString("pt-BR",{weekday:"short"}).replace(".","");
+    const pausas=d.breaks.length===0?"—":d.breaks.map(b=>`${fmtTime(b.start)}-${b.end?fmtTime(b.end):"..."}`).join("  ");
+    const incompleto=!d.exitTime||d.breaks.some(b=>!b.end);
+    doc.setTextColor(44,32,32);doc.text(`${fD(new Date(d.date))} (${wd})`,M,y);
+    doc.text(fmtTime(d.entryTime),M+52,y);
+    doc.text(pausas,M+78,y);
+    doc.text(d.exitTime?fmtTime(d.exitTime):"—",M+130,y);
+    doc.setFont("helvetica","bold");doc.setTextColor(45,122,79);doc.text(wH(d.workedMin),W-M,y,{align:"right"});
+    doc.setFont("helvetica","normal");
+    if(incompleto){doc.setTextColor(184,50,50);doc.setFontSize(7);doc.text("marcação incompleta",M,y+3.5);doc.setFontSize(9);}
+    doc.setDrawColor(245,237,232);doc.line(M,y+(incompleto?5:2.5),W-M,y+(incompleto?5:2.5));
+    y+=incompleto?9:7;
+  });
+  if(y>250){doc.addPage();head();y=44;}
+  y=Math.max(y+24,240);
+  doc.setDrawColor(44,32,32);doc.setLineWidth(0.3);
+  doc.line(M,y,M+78,y);doc.line(W-M-78,y,W-M,y);
+  doc.setTextColor(158,126,120);doc.setFontSize(8);
+  doc.text(personName,M+39,y+4,{align:"center"});doc.text("Supervisão / Administração",W-M-39,y+4,{align:"center"});
+  const n=doc.getNumberOfPages();
+  for(let i=1;i<=n;i++){doc.setPage(i);doc.setFontSize(7);doc.setTextColor(158,126,120);
+    doc.text(`Via Íntima · ${storeName} · ${fD(from)} a ${fD(to)} · gerado em ${new Date().toLocaleString("pt-BR")} · pág. ${i}/${n}`,M,290);}
+  return doc;
+}
+async function exportAllPontoZip({stores,allHist,sessions,fromStr,toStr,onProgress}){
+  await _loadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+  await _loadScript("https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js");
+  const {jsPDF}=window.jspdf;
+  const from=new Date(fromStr+"T00:00:00"),to=new Date(toStr+"T23:59:59");
+  const safe=t=>String(t).normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^A-Za-z0-9 _-]+/g,"").trim();
+  const zip=new window.JSZip();
+  let count=0;
+  for(const st of stores){
+    const dayList=[...(allHist[st.id]||[])];
+    const cur=sessions[st.id];
+    if(cur?.startedAt)dayList.push({...cur,id:"current"});
+    for(const m of (st.roster||[])){
+      const days=pontoDaysFor(dayList,m.name,from,to);
+      if(days.length===0)continue; // sem registro no período: não gera PDF vazio
+      const doc=buildPontoPdf(jsPDF,st.name,m.name,from,to,days);
+      zip.file(`Ponto - ${safe(st.name)} - ${safe(m.name)} - ${fromStr} a ${toStr}.pdf`,doc.output("arraybuffer"));
+      count++;onProgress&&onProgress(count);
+    }
+  }
+  if(count===0)return 0;
+  const blob=await zip.generateAsync({type:"blob"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`Folhas de ponto - ${fromStr} a ${toStr}.zip`;
+  document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},800);
+  return count;
 }
 
 function exportPontoPDF(storeName,personName,from,to,days,totalWorkedMin){
