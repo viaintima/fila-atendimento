@@ -1,24 +1,36 @@
 rules_version = '2';
-// Fila de Vez — regras com login (Firebase Authentication) e perfis.
-// Perfis ficam em users/{uid} = { role: "store" | "admin" | "supervisao" | "logistica", storeId? }
-// users/* só é escrito pelo Console do Firebase ou por script com Admin SDK.
+// Fila de Vez — regras com login (Firebase Authentication) e perfis. Funciona no plano gratuito (Spark).
+// Perfil de cada conta:
+//   • de preferência no próprio login (custom claims role/storeId, gravadas pelos scripts):
+//     não custa nenhuma leitura extra do banco, o que poupa a cota diária do plano gratuito;
+//   • ou, para lojas criadas pelo painel do Admin, em users/{uid} = { role, storeId }
+//     (1 leitura extra por verificação, até o `npm run conferir -- --corrigir` passar a perfil para o login).
 // Tudo o que não está listado aqui fica bloqueado.
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // ── Funções de apoio ─────────────────────────────
     function signedIn()   { return request.auth != null; }
-    function me()         { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
-    function hasRole(r)   { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && me().role == r; }
+    function claimRole()  { return request.auth.token.get("role", ""); }
+    function userPath()   { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function me()         { return get(userPath()).data; }
+    // perfil pelo documento só é consultado quando o login não traz perfil
+    function docHas(r)    { return claimRole() == "" && exists(userPath()) && me().role == r; }
+    function hasRole(r)   { return signedIn() && (claimRole() == r || docHas(r)); }
     function isAdmin()    { return hasRole("admin"); }
     function isSup()      { return hasRole("supervisao"); }
     function isLog()      { return hasRole("logistica"); }
     function isStaff()    { return isAdmin() || isSup(); }
     function isStore()    { return hasRole("store"); }
-    function ownStore(id) { return isStore() && me().storeId == id; }
+    function storeIs(id)  {
+      return signedIn() && (
+        (claimRole() == "store" && request.auth.token.get("storeId", "") == id) ||
+        (docHas("store") && me().storeId == id));
+    }
+    function ownStore(id)     { return storeIs(id); }
     // a loja só grava documentos com o próprio storeId
-    function writesOwnStore() { return isStore() && request.resource.data.storeId == me().storeId; }
-    function readsOwnStore()  { return isStore() && resource.data.storeId == me().storeId; }
+    function writesOwnStore() { return storeIs(request.resource.data.storeId); }
+    function readsOwnStore()  { return storeIs(resource.data.storeId); }
 
     // ── Perfis ───────────────────────────────────────
     match /users/{uid} {

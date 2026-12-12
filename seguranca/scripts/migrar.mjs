@@ -6,7 +6,8 @@
 // O que faz, nesta ordem:
 //  1. Backup completo do banco em seguranca/backups/ (inclui os PINs de hoje, para poder voltar).
 //  2. Para cada loja: cria/atualiza a conta loja-<id>@fila.viaintima.app com o PIN novo,
-//     grava users/{uid} = {role:"store", storeId} e storesPublic/{id} = {name, active}.
+//     grava o perfil no próprio login (custom claims) e em users/{uid} = {role:"store", storeId},
+//     e storesPublic/{id} = {name, active}. Tudo gratuito (plano Spark).
 //  3. Contas compartilhadas admin@, supervisao@, logistica@ com PIN novo e users/{uid}.
 //  4. NÃO mexe nos PINs de hoje (stores/{id}.pin e config/{perfil}). O app antigo continua
 //     funcionando igual, com os PINs de sempre, enquanto o login novo não for ligado.
@@ -34,6 +35,7 @@ const linhas = [["tipo", "nome", "id", "login", "pin_novo"]];
 for (const s of stores) {
   const pin = genPin();
   const uid = await upsertUser(auth, storeEmail(s.id), pin, `Loja ${s.name}`);
+  await auth.setCustomUserClaims(uid, { role: "store", storeId: s.id });  // perfil no login: 0 leituras extras
   await db.doc(`users/${uid}`).set({ role: "store", storeId: s.id, email: storeEmail(s.id), migradoEm: new Date().toISOString() });
   await db.doc(`storesPublic/${s.id}`).set({ name: s.name, active: s.active !== false });
   linhas.push(["loja", s.name, s.id, storeEmail(s.id), pin]);
@@ -43,6 +45,7 @@ for (const s of stores) {
 for (const role of ROLES) {
   const pin = genPin();
   const uid = await upsertUser(auth, roleEmail(role), pin, role);
+  await auth.setCustomUserClaims(uid, { role });
   await db.doc(`users/${uid}`).set({ role, email: roleEmail(role), migradoEm: new Date().toISOString() });
   linhas.push(["perfil", role, "", roleEmail(role), pin]);
   console.log(`✓ Perfil ${role}`);

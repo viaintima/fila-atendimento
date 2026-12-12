@@ -5,6 +5,7 @@
   "description": "Scripts de migração, backup e volta do login seguro do App Fila de Vez",
   "scripts": {
     "backup": "node scripts/backup.mjs",
+    "restaurar": "node scripts/restaurar.mjs",
     "migrar": "node scripts/migrar.mjs",
     "conferir": "node scripts/conferir.mjs",
     "voltar": "node scripts/voltar.mjs",

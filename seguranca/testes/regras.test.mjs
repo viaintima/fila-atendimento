@@ -107,3 +107,28 @@ test("conta sem perfil não acessa nada", async () => {
   await assertFails(getDoc(doc(db, "stores/A")));
   await assertFails(getDoc(doc(db, "sessions/A")));
 });
+
+// Perfil gravado no próprio login (custom claims): o jeito econômico para o plano gratuito.
+const asClaims = (uid, claims) => env.authenticatedContext(uid, claims).firestore();
+
+test("perfil no login (claims): loja A sem documento users", async () => {
+  const db = asClaims("cA", { role: "store", storeId: "A" });
+  await assertSucceeds(getDoc(doc(db, "sessions/A")));
+  await assertFails(getDoc(doc(db, "sessions/B")));
+  await assertSucceeds(getDocs(query(collection(db, "reservations"), where("storeId", "==", "A"))));
+  await assertFails(getDoc(doc(db, "reservations/rB")));
+  await assertFails(getDoc(doc(db, "customers/21999999999")));
+});
+
+test("perfil no login (claims): supervisão e admin", async () => {
+  await assertSucceeds(getDoc(doc(asClaims("cS", { role: "supervisao" }), "sessions/B")));
+  await assertSucceeds(setDoc(doc(asClaims("cAdm", { role: "admin" }), "storesPublic/Z"), { name: "Z", active: true }));
+  await assertFails(setDoc(doc(asClaims("cS2", { role: "supervisao" }), "storesPublic/Z"), { name: "Z", active: true }));
+});
+
+test("claims mandam: documento users forjado não promove uma loja", async () => {
+  await env.withSecurityRulesDisabled(async c => { await setDoc(doc(c.firestore(), "users/cA2"), { role: "admin" }); });
+  const db = asClaims("cA2", { role: "store", storeId: "A" });
+  await assertFails(setDoc(doc(db, "stores/A"), { name: "X" }, { merge: true }));
+  await assertFails(getDoc(doc(db, "sessions/B")));
+});

@@ -1,0 +1,52 @@
+# Backup diário e gratuito do Firestore (plano Spark não tem backup agendado).
+# Roda todo dia às 03:17 (horário de Brasília) e guarda o arquivo CRIPTOGRAFADO por 14 dias
+# em Actions → (execução) → Artifacts. Sem as duas "secrets" abaixo, o robô não faz nada.
+#
+# Configurar uma vez: GitHub → Settings → Secrets and variables → Actions → New repository secret
+#   FIREBASE_CHAVE_SERVICO = conteúdo inteiro do arquivo chave-servico.json
+#   BACKUP_SENHA           = uma senha forte (guarde num cofre de senhas: sem ela o backup não abre)
+name: Backup Firestore
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Conferir secrets
+        id: chk
+        env:
+          K: ${{ secrets.FIREBASE_CHAVE_SERVICO }}
+          S: ${{ secrets.BACKUP_SENHA }}
+        run: |
+          if [ -z "$K" ] || [ -z "$S" ]; then echo "Secrets não configuradas: backup pulado."; echo "ok=0" >> "$GITHUB_OUTPUT"; else echo "ok=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Gerar backup
+        if: steps.chk.outputs.ok == '1'
+        working-directory: seguranca
+        env:
+          FIREBASE_CHAVE_SERVICO: ${{ secrets.FIREBASE_CHAVE_SERVICO }}
+          BACKUP_SENHA: ${{ secrets.BACKUP_SENHA }}
+        run: |
+          umask 077
+          npm install --omit=dev --no-audit --no-fund
+          printf '%s' "$FIREBASE_CHAVE_SERVICO" > /tmp/chave.json
+          node scripts/backup.mjs --chave /tmp/chave.json
+          rm -f /tmp/chave.json
+          D=$(date -u +%Y-%m-%d)
+          tar -czf /tmp/backup.tgz backups
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in /tmp/backup.tgz -out "/tmp/firestore-$D.tgz.enc" -pass env:BACKUP_SENHA
+          rm -rf backups /tmp/backup.tgz
+      - uses: actions/upload-artifact@v4
+        if: steps.chk.outputs.ok == '1'
+        with:
+          name: firestore-backup
+          path: /tmp/firestore-*.tgz.enc
+          retention-days: 14

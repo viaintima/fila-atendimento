@@ -10,6 +10,20 @@
 | 2. Regras do banco | Console do Firebase → Firestore → Regras | `regras/firestore.rules.seguro` | a cópia que você salva no passo 0 |
 | 3. PINs de hoje | banco (`stores/*.pin`, `config/*`) | continuam lá, sem uso | o app antigo usa eles |
 
+## Custo: zero (plano gratuito Spark)
+
+Nada aqui exige o plano Blaze:
+
+| Peça | Serviço | Grátis? |
+|---|---|---|
+| Login (e-mail/senha) | Firebase Authentication | Sim, no Spark |
+| Regras por perfil | Firestore Security Rules | Sim. O perfil fica gravado no próprio login (*custom claims*), então as regras **não gastam leituras extras** da cota de 50 mil/dia |
+| Migração, PINs e conferência | Scripts no seu computador (Admin SDK) | Sim |
+| Backup diário | Robô do GitHub (Actions), com arquivo criptografado | Sim (2.000 min/mês grátis em repositório privado; o backup leva cerca de 1 min/dia) |
+| Versão de teste (preview) | Vercel Hobby | Sim |
+
+O que **não** está incluído, por exigir Blaze: backup nativo do Firestore, Cloud Functions e recuperação pontual (PITR). O backup pelo GitHub substitui o primeiro. Os outros dois não fazem falta neste plano.
+
 O código novo entra **desligado**. Sem a variável, o app funciona exatamente como hoje. Por isso o merge na `main` é seguro a qualquer momento.
 
 ---
@@ -45,7 +59,13 @@ A migração faz outro backup antes de gravar e cria as contas com **PINs novos 
 
 *(Neste momento as regras abertas ainda valem, então o teste confere o app, não as regras. As regras são testadas no passo 5.)*
 
-**5. Testar as regras (recomendado).** Precisa de Java instalado:
+**5. Ligar o backup diário gratuito.** GitHub → repositório → Settings → Secrets and variables → Actions → *New repository secret*:
+- `FIREBASE_CHAVE_SERVICO`: colar o conteúdo inteiro do `chave-servico.json`
+- `BACKUP_SENHA`: uma senha forte. Guarde num cofre de senhas, porque **sem ela o backup não abre**.
+
+Depois, em Actions → **Backup Firestore** → *Run workflow*, para testar. Todo dia às 03:17 o robô gera um arquivo **criptografado** e o guarda por 14 dias (Actions → execução → *Artifacts*). Como o backup tem telefone de cliente, ele só sai do robô criptografado, mesmo que o repositório seja público. Ainda assim, recomendamos deixar o repositório **privado**.
+
+**6. Testar as regras (recomendado).** Precisa de Java instalado:
 ```
 npm install --include=dev
 npm run testar-regras
@@ -54,18 +74,18 @@ O teste roda no emulador local, sem tocar no banco real: confere que sem login n
 
 ## Virada (fora do horário das lojas, cerca de 15 min)
 
-**6. Ligar o código.** Merge da `seguranca-login` na `main` (se ainda não foi feito). Em Vercel → Environment Variables, coloque `VITE_AUTH_MODE` = `firebase` também em **Production** → Deployments → **Redeploy**.
+**7. Ligar o código.** Merge da `seguranca-login` na `main` (se ainda não foi feito). Em Vercel → Environment Variables, coloque `VITE_AUTH_MODE` = `firebase` também em **Production** → Deployments → **Redeploy**.
 
-**7. Ligar as regras.** Console → Firestore → Regras → colar `regras/firestore.rules.seguro` → **Publicar**.
+**8. Ligar as regras.** Console → Firestore → Regras → colar `regras/firestore.rules.seguro` → **Publicar**.
 *A ordem importa: primeiro o código (o app novo funciona com as regras abertas), depois as regras.*
 
-**8. Conferir:**
+**9. Conferir:**
 ```
 npm run conferir                  # mostra se há perfis ou contas fora do padrão
 npm run conferir -- --corrigir    # se apontar algo
 ```
 
-**9. Testar uma loja e cada perfil** em produção e entregar os PINs novos às gerentes (pessoalmente ou por mensagem individual, nunca no grupo). Em cada tablet, recarregar a página e entrar uma vez com o PIN novo.
+**10. Testar uma loja e cada perfil** em produção e entregar os PINs novos às gerentes (pessoalmente ou por mensagem individual, nunca no grupo). Em cada tablet, recarregar a página e entrar uma vez com o PIN novo.
 
 ## Se der problema: voltar (cerca de 5 min)
 
@@ -89,6 +109,8 @@ Apaga os PINs antigos do banco (faz backup antes). A partir daí, para voltar é
 ## No dia a dia
 
 - **Trocar o PIN de uma loja:** `npm run trocar-pin -- --loja <id>` (ou `--perfil supervisao`). Gera um PIN novo e desconecta os aparelhos logados.
-- **Loja nova:** Admin → Lojas → Nova loja (botão "Gerar" cria o PIN).
-- **Backup manual:** `npm run backup` (arquivo em `seguranca/backups/`).
+- **Loja nova:** Admin → Lojas → Nova loja (botão "Gerar" cria o PIN). Depois, quando puder, rode `npm run conferir -- --corrigir`: ele grava o perfil da loja no login, e as regras deixam de gastar leitura extra com ela. (Sem isso, a loja funciona normalmente; só consome um pouco mais da cota.)
+- **Restaurar dados:** `npm run restaurar -- --arquivo backups/<arquivo>.json --caminho reservations` mostra o que seria restaurado. Acrescente `--gravar` para gravar. Para um backup do GitHub, baixe o *artifact* e abra antes com:
+  `openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in firestore-AAAA-MM-DD.tgz.enc -out b.tgz && tar -xzf b.tgz`
+- **Backup manual:** `npm run backup` (arquivo em `seguranca/backups/`). O diário roda sozinho no GitHub.
 - **Arquivos sensíveis** (`chave-servico.json`, `pins-novos-*.csv`, `backups/`): ficam só no seu computador. Apague o CSV depois de entregar os PINs.
