@@ -1,0 +1,1 @@
+{ "firestore": { "rules": "regras/firestore.rules.seguro" }, "emulators": { "firestore": { "port": 8085 } } }

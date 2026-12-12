@@ -3,7 +3,8 @@ import {
   doc, collection, onSnapshot, setDoc, getDoc,
   getDocs, serverTimestamp, query, orderBy, where, deleteDoc,
 } from "firebase/firestore";
-import { db } from "./firebase.js";
+import { db, auth, SECURE, storeEmail, roleEmail, MIN_PIN, createStoreAccount, genPin } from "./firebase.js";
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from "firebase/auth";
 
 const VI = {
   blush:     "#F2B5C0",
@@ -48,6 +49,8 @@ const cap      = s   => s.charAt(0).toUpperCase()+s.slice(1);
 const ini      = n   => n.trim().split(" ").map(w=>w[0]).slice(0,2).join("").toUpperCase();
 
 const storeRef   = id => doc(db,"stores",id);
+const storePublicRef = id => doc(db,"storesPublic",id);
+const userRef    = id => doc(db,"users",id);
 const sessionRef = id => doc(db,"sessions",id);
 const adminRef   = ()  => doc(db,"config","admin");
 const supervisaoRef = () => doc(db,"config","supervisao");
@@ -289,10 +292,12 @@ async function createReservation({
 }
 
 // Checa reservas ativas do mesmo telefone antes de salvar (aviso, não bloqueio).
-async function findActiveReservationsByPhone(phone){
+async function findActiveReservationsByPhone(phone,storeId=null){
   const normalized=normalizePhone(phone);
   if(normalized.length<8) return [];
-  const snap=await getDocs(query(reservationsCol(), orderBy("createdAt","desc")));
+  // No modo seguro a loja só pode ler as próprias reservas: filtra por loja e ordena aqui.
+  const q=SECURE&&storeId?query(reservationsCol(),where("storeId","==",storeId)):query(reservationsCol(), orderBy("createdAt","desc"));
+  const snap=await getDocs(q);
   return snap.docs.map(d=>d.data()).filter(r=>r.normalizedPhone===normalized&&RESERVATION_OPEN_STATUSES.includes(liveReservationStatus(r)));
 }
 
@@ -883,16 +888,45 @@ const RSection = ({title,children}) => (
   </div>
 );
 export default function App() {
-  const [screen,setScreen]=useState("login");
+  const [screen,setScreen]=useState(SECURE?"boot":"login");
   const [store,setStore]=useState(null);
-  useEffect(()=>{const u=onSnapshot(doc(db,"config","integracoes"),sn=>{if(sn.exists()){setIntegCfg(sn.data());flushOutbox();}},()=>{});flushOutbox();return()=>u();},[]);
+  const [authUid,setAuthUid]=useState(null);
+  // Modo seguro: ao abrir o app, recupera a sessão salva no aparelho e vai direto para a tela do perfil.
+  useEffect(()=>{
+    if(!SECURE)return;
+    return onAuthStateChanged(auth,async u=>{
+      setAuthUid(u?.uid||null);
+      if(!u){setStore(null);setScreen("login");return;}
+      try{
+        const prof=await getDoc(userRef(u.uid));
+        const p=prof.exists()?prof.data():null;
+        if(p?.role==="store"&&p.storeId){
+          const pub=await getDoc(storePublicRef(p.storeId));
+          setStore({id:p.storeId,name:pub.exists()?pub.data().name:p.storeId});setScreen("store");
+        }else if(p&&["admin","supervisao","logistica"].includes(p.role)){setScreen(p.role);}
+        else{await signOut(auth);setScreen("login");}
+      }catch(e){await signOut(auth).catch(()=>{});setScreen("login");}
+    });
+  },[]);
+  // Configuração dos webhooks: no modo seguro só dá para ler depois do login.
+  useEffect(()=>{
+    if(SECURE&&!authUid){flushOutbox();return;}
+    const u=onSnapshot(doc(db,"config","integracoes"),sn=>{if(sn.exists()){setIntegCfg(sn.data());flushOutbox();}},()=>{});flushOutbox();return()=>u();
+  },[authUid]);
+  const logout=async()=>{setStore(null);setScreen("login");if(SECURE)await signOut(auth).catch(()=>{});};
+  if(screen==="boot") return (
+    <div style={{minHeight:"100vh",background:VI.bg,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <style>{CSS}</style>
+      <div style={{width:24,height:24,border:`2px solid ${VI.border}`,borderTopColor:VI.terra,borderRadius:"50%",animation:"spin .7s linear infinite"}}/>
+    </div>
+  );
   return (<>
     <SyncIndicator/>
     {screen==="login"&&<LoginPage onStore={s=>{setStore(s);setScreen("store");}} onAdmin={()=>setScreen("admin")} onSupervisao={()=>setScreen("supervisao")} onLogistica={()=>setScreen("logistica")}/>}
-    {screen==="store"&&<StoreApp store={store} onLogout={()=>{setStore(null);setScreen("login");}}/>}
-    {screen==="admin"&&<AdminDashboard onLogout={()=>setScreen("login")}/>}
-    {screen==="supervisao"&&<SupervisaoDashboard onLogout={()=>setScreen("login")}/>}
-    {screen==="logistica"&&<LogisticaDashboard onLogout={()=>setScreen("login")}/>}
+    {screen==="store"&&store&&<StoreApp store={store} onLogout={logout}/>}
+    {screen==="admin"&&<AdminDashboard onLogout={logout}/>}
+    {screen==="supervisao"&&<SupervisaoDashboard onLogout={logout}/>}
+    {screen==="logistica"&&<LogisticaDashboard onLogout={logout}/>}
   </>);
 }
 
@@ -956,19 +990,33 @@ function LoginPage({onStore,onAdmin,onSupervisao,onLogistica}) {
   const [busy,setBusy]=useState(false);
 
   useEffect(()=>{
-    const u=onSnapshot(collection(db,"stores"),snap=>{
+    // Modo seguro: antes do login só a lista pública (nome da loja) pode ser lida.
+    const u=onSnapshot(collection(db,SECURE?"storesPublic":"stores"),snap=>{
       setStores(snap.docs.map(d=>({id:d.id,...d.data()})).filter(s=>s.active!==false).sort((a,b)=>a.name.localeCompare(b.name)));
-    });
+    },()=>setStores([]));
     return()=>u();
   },[]);
-  useEffect(()=>{getDoc(adminRef()).then(d=>setFirstRun(!d.exists()));},[]);
-  useEffect(()=>{getDoc(supervisaoRef()).then(d=>setFirstRunSup(!d.exists()));},[]);
-  useEffect(()=>{getDoc(logisticaConfigRef()).then(d=>setFirstRunLog(!d.exists()));},[]);
+  // Modo seguro: não existe mais "primeira vez — crie o PIN"; contas são criadas pelo script de migração.
+  useEffect(()=>{if(SECURE){setFirstRun(false);return;}getDoc(adminRef()).then(d=>setFirstRun(!d.exists()));},[]);
+  useEffect(()=>{if(SECURE){setFirstRunSup(false);return;}getDoc(supervisaoRef()).then(d=>setFirstRunSup(!d.exists()));},[]);
+  useEffect(()=>{if(SECURE){setFirstRunLog(false);return;}getDoc(logisticaConfigRef()).then(d=>setFirstRunLog(!d.exists()));},[]);
+
+  // Login pelo Firebase Authentication. Quem decide a tela depois é o App (onAuthStateChanged).
+  const secureLogin=async(email,code)=>{
+    try{await signInWithEmailAndPassword(auth,email,code);}
+    catch(e){
+      const c=e?.code||"";
+      setErr(c==="auth/too-many-requests"?"Muitas tentativas. Aguarde alguns minutos.":
+             c==="auth/network-request-failed"?"Sem internet. Tente de novo.":"PIN incorreto.");
+      setBusy(false);
+    }
+  };
 
   const loginStore=async()=>{
     setErr("");setBusy(true);
     if(!storeId){setErr("Selecione uma loja.");setBusy(false);return;}
     if(!pin){setErr("Digite o PIN.");setBusy(false);return;}
+    if(SECURE){await secureLogin(storeEmail(storeId),pin);return;}
     const snap=await getDoc(storeRef(storeId));
     if(!snap.exists()||snap.data().pin!==pin){setErr("PIN incorreto.");setBusy(false);return;}
     onStore({id:storeId,name:snap.data().name});
@@ -976,6 +1024,7 @@ function LoginPage({onStore,onAdmin,onSupervisao,onLogistica}) {
   const loginAdmin=async()=>{
     setErr("");setBusy(true);
     if(!adminPin){setErr("Digite o PIN.");setBusy(false);return;}
+    if(SECURE){await secureLogin(roleEmail("admin"),adminPin);return;}
     const snap=await getDoc(adminRef());
     if(!snap.exists()||snap.data().pin!==adminPin){setErr("PIN incorreto.");setBusy(false);return;}
     onAdmin();
@@ -987,6 +1036,7 @@ function LoginPage({onStore,onAdmin,onSupervisao,onLogistica}) {
   const loginSupervisao=async()=>{
     setErr("");setBusy(true);
     if(!supPin){setErr("Digite o PIN.");setBusy(false);return;}
+    if(SECURE){await secureLogin(roleEmail("supervisao"),supPin);return;}
     const snap=await getDoc(supervisaoRef());
     if(!snap.exists()||snap.data().pin!==supPin){setErr("PIN incorreto.");setBusy(false);return;}
     onSupervisao();
@@ -998,6 +1048,7 @@ function LoginPage({onStore,onAdmin,onSupervisao,onLogistica}) {
   const loginLogistica=async()=>{
     setErr("");setBusy(true);
     if(!logPin){setErr("Digite o PIN.");setBusy(false);return;}
+    if(SECURE){await secureLogin(roleEmail("logistica"),logPin);return;}
     const snap=await getDoc(logisticaConfigRef());
     if(!snap.exists()||snap.data().pin!==logPin){setErr("PIN incorreto.");setBusy(false);return;}
     onLogistica();
@@ -1391,7 +1442,7 @@ function StoreApp({store,onLogout}) {
   const removeResItem=(i)=>setResDraft(d=>({...d,items:d.items.length>1?d.items.filter((_,idx)=>idx!==i):d.items}));
   const checkResPhone=async()=>{
     if(!resDraft?.customerPhone)return;
-    const found=await findActiveReservationsByPhone((normalizePhoneBR(resDraft.customerPhone)||resDraft.customerPhone).replace(/^\+55/,""));
+    const found=await findActiveReservationsByPhone((normalizePhoneBR(resDraft.customerPhone)||resDraft.customerPhone).replace(/^\+55/,""),store.id);
     setResPhoneWarning(found.filter(r=>r.originalServiceId!==resDraft.originalServiceId));
   };
   const resTamanhoFinal=()=>resDraft?(resDraft.tamanho==="outro"?(resDraft.tamanhoOutro||"").trim():resDraft.tamanho):"";
@@ -2605,9 +2656,35 @@ function AdminDashboard({onLogout}) {
   const allSales=actSt.reduce((a,s)=>a+(sessions[s.id]?.services||[]).filter(x=>x.isSale).length,0);
   const allConv=allSvc>0?Math.round((allSales/allSvc)*100):0;
 
-  const addStore=async()=>{if(!newName.trim()||!newPin.trim())return;setSaving(true);await setDoc(storeRef(uid()),{name:newName.trim(),pin:newPin.trim(),active:true,createdAt:serverTimestamp()});setNewName("");setNewPin("");setShowAdd(false);setSaving(false);};
-  const saveEdit=async()=>{if(!editSt)return;setSaving(true);await setDoc(storeRef(editSt.id),{name:editSt.name,pin:editSt.pin},{merge:true});setEditSt(null);setSaving(false);};
-  const toggleActive=async s=>await setDoc(storeRef(s.id),{active:!s.active},{merge:true});
+  const [storeMsg,setStoreMsg]=useState("");
+  const addStore=async()=>{
+    if(!newName.trim()||!newPin.trim())return;
+    if(!SECURE){setSaving(true);await setDoc(storeRef(uid()),{name:newName.trim(),pin:newPin.trim(),active:true,createdAt:serverTimestamp()});setNewName("");setNewPin("");setShowAdd(false);setSaving(false);return;}
+    // Modo seguro: cria a conta da loja no Firebase Authentication. O PIN não é gravado no banco.
+    const pinV=newPin.trim();
+    if(!/^\d+$/.test(pinV)||pinV.length<MIN_PIN){setStoreMsg(`O PIN precisa ter ${MIN_PIN} números ou mais.`);return;}
+    setSaving(true);setStoreMsg("");
+    try{
+      const id=uid(), name=newName.trim();
+      const authUid=await createStoreAccount(id,pinV);
+      await setDoc(userRef(authUid),{role:"store",storeId:id,email:storeEmail(id),createdAt:serverTimestamp()});
+      await setDoc(storeRef(id),{name,active:true,createdAt:serverTimestamp()});
+      await setDoc(storePublicRef(id),{name,active:true});
+      setNewName("");setNewPin("");setShowAdd(false);
+      setStoreMsg(`Loja "${name}" criada. PIN: ${pinV} — anote e entregue à gerente; ele não fica salvo no sistema.`);
+    }catch(e){setStoreMsg("Não foi possível criar a loja: "+(e?.code||e?.message||"erro"));}
+    setSaving(false);
+  };
+  const saveEdit=async()=>{
+    if(!editSt)return;setSaving(true);
+    if(SECURE){await setDoc(storeRef(editSt.id),{name:editSt.name},{merge:true});await setDoc(storePublicRef(editSt.id),{name:editSt.name},{merge:true});}
+    else await setDoc(storeRef(editSt.id),{name:editSt.name,pin:editSt.pin},{merge:true});
+    setEditSt(null);setSaving(false);
+  };
+  const toggleActive=async s=>{
+    await setDoc(storeRef(s.id),{active:!s.active},{merge:true});
+    if(SECURE)await setDoc(storePublicRef(s.id),{active:!s.active},{merge:true});
+  };
 
   // Keep the open "Equipe" modal reflecting live Firestore data (roster edits
   // from another tab/device, or our own writes coming back through onSnapshot).
@@ -3112,20 +3189,22 @@ function AdminDashboard({onLogout}) {
         <div style={{fontSize:11,fontWeight:600,textTransform:"uppercase",letterSpacing:"0.06em",color:VI.muted}}>Lojas ({stores.length})</div>
         <Btn variant="accent" style={{display:"flex",alignItems:"center",gap:5}} onClick={()=>setShowAdd(true)}><Icon name="plus" size={13} color="#fff"/>Nova loja</Btn>
       </div>
+      {SECURE&&storeMsg&&!showAdd&&<div style={{background:VI.greenBg,border:`1px solid ${VI.border}`,borderRadius:10,padding:"10px 14px",fontSize:13,color:VI.carvao,marginBottom:12,display:"flex",justifyContent:"space-between",gap:10}}><span>{storeMsg}</span><button onClick={()=>setStoreMsg("")} style={{border:"none",background:"transparent",cursor:"pointer",color:VI.muted}}>✕</button></div>}
+      {SECURE&&<p style={{fontSize:12,color:VI.muted,marginBottom:12,lineHeight:1.5}}>Para trocar o PIN de uma loja, use o script <code>trocar-pin</code> (pasta <code>seguranca/</code>). Os PINs não ficam mais salvos no banco.</p>}
       {stores.length===0&&<div style={{textAlign:"center",padding:32,color:VI.muted}}><Icon name="store" size={30} color={VI.border} sw={1}/><p style={{marginTop:10}}>Nenhuma loja cadastrada.</p></div>}
       {stores.map(s=>(
         <div key={s.id} style={{background:VI.surface,border:`1px solid ${VI.border}`,borderRadius:12,padding:"13px 15px",marginBottom:7,opacity:s.active===false?.55:1}}>
           {editSt?.id===s.id
-            ?<div><div style={{display:"flex",gap:8,marginBottom:8}}><Inp value={editSt.name} style={{marginBottom:0,flex:1}} onChange={e=>setEditSt({...editSt,name:e.target.value})} placeholder="Nome"/><Inp value={editSt.pin} style={{marginBottom:0,width:95}} onChange={e=>setEditSt({...editSt,pin:e.target.value})} placeholder="PIN"/></div><div style={{display:"flex",gap:8}}><Btn variant="ghost" onClick={()=>setEditSt(null)}>Cancelar</Btn><Btn variant="accent" disabled={saving} onClick={saveEdit}>{saving?"Salvando…":"Salvar"}</Btn></div></div>
+            ?<div><div style={{display:"flex",gap:8,marginBottom:8}}><Inp value={editSt.name} style={{marginBottom:0,flex:1}} onChange={e=>setEditSt({...editSt,name:e.target.value})} placeholder="Nome"/>{!SECURE&&<Inp value={editSt.pin} style={{marginBottom:0,width:95}} onChange={e=>setEditSt({...editSt,pin:e.target.value})} placeholder="PIN"/>}</div><div style={{display:"flex",gap:8}}><Btn variant="ghost" onClick={()=>setEditSt(null)}>Cancelar</Btn><Btn variant="accent" disabled={saving} onClick={saveEdit}>{saving?"Salvando…":"Salvar"}</Btn></div></div>
             :<div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                <div><div style={{fontWeight:600,fontSize:14,color:VI.carvao}}>{s.name}</div><div style={{fontSize:12,color:VI.muted,marginTop:2,display:"flex",alignItems:"center",gap:5}}>PIN: <code style={{background:VI.surfaceAlt,padding:"1px 7px",borderRadius:5,letterSpacing:"0.1em",border:`1px solid ${VI.border}`}}>{s.pin}</code>{s.active===false&&<span style={{color:VI.red}}>· Inativa</span>}</div></div>
+                <div><div style={{fontWeight:600,fontSize:14,color:VI.carvao}}>{s.name}</div><div style={{fontSize:12,color:VI.muted,marginTop:2,display:"flex",alignItems:"center",gap:5}}>{SECURE?<span>PIN protegido</span>:<>PIN: <code style={{background:VI.surfaceAlt,padding:"1px 7px",borderRadius:5,letterSpacing:"0.1em",border:`1px solid ${VI.border}`}}>{s.pin}</code></>}{s.active===false&&<span style={{color:VI.red}}>· Inativa</span>}</div></div>
                 <div style={{display:"flex",gap:5}}><Btn variant="sm" style={{display:"flex",alignItems:"center",gap:4}} onClick={()=>setTeamStore(s)}><Icon name="users" size={11} color={VI.muted}/>Equipe{(s.roster||[]).length>0?` (${s.roster.length})`:""}</Btn><Btn variant="sm" style={{display:"flex",alignItems:"center",gap:4}} onClick={()=>setEditSt({id:s.id,name:s.name,pin:s.pin})}><Icon name="edit" size={11} color={VI.muted}/>Editar</Btn><Btn variant="sm" style={{color:s.active===false?VI.green:VI.yellow}} onClick={()=>toggleActive(s)}>{s.active===false?"Ativar":"Pausar"}</Btn></div>
               </div>}
         </div>
       ))}
     </div>}
 
-    {showAdd&&<Modal onClose={()=>setShowAdd(false)}><MIcon name="store"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>Nova loja</h2><p style={{color:VI.muted,fontSize:13,marginBottom:18}}>Defina o nome e o PIN de acesso</p><Inp autoFocus value={newName} placeholder="Nome da loja" onChange={e=>setNewName(e.target.value)}/><Inp value={newPin} placeholder="PIN (ex: 1234)" onChange={e=>setNewPin(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addStore()}/><div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={()=>setShowAdd(false)}>Cancelar</Btn><Btn variant="accent" disabled={saving||!newName.trim()||!newPin.trim()} onClick={addStore}>{saving?"Salvando…":"Criar loja"}</Btn></div></Modal>}
+    {showAdd&&<Modal onClose={()=>setShowAdd(false)}><MIcon name="store"/><h2 style={{fontSize:17,fontWeight:600,color:VI.carvao,marginBottom:5}}>Nova loja</h2><p style={{color:VI.muted,fontSize:13,marginBottom:18}}>Defina o nome e o PIN de acesso</p><Inp autoFocus value={newName} placeholder="Nome da loja" onChange={e=>setNewName(e.target.value)}/><div style={{display:"flex",gap:8}}><Inp value={newPin} style={{flex:1}} placeholder={SECURE?`PIN (${MIN_PIN}+ números)`:"PIN (ex: 1234)"} onChange={e=>setNewPin(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addStore()}/>{SECURE&&<Btn variant="ghost" style={{marginBottom:12}} onClick={()=>setNewPin(genPin())}>Gerar</Btn>}</div>{SECURE&&storeMsg&&<p style={{color:VI.red,fontSize:12,marginBottom:10}}>{storeMsg}</p>}<div style={{display:"flex",gap:8,justifyContent:"flex-end"}}><Btn variant="ghost" onClick={()=>setShowAdd(false)}>Cancelar</Btn><Btn variant="accent" disabled={saving||!newName.trim()||!newPin.trim()} onClick={addStore}>{saving?"Salvando…":"Criar loja"}</Btn></div></Modal>}
 
     {teamStore&&<Modal onClose={()=>{setTeamStore(null);setNewMemberName("");}}>
       <MIcon name="users"/>

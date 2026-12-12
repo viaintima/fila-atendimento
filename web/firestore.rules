@@ -1,24 +1,100 @@
 rules_version = '2';
+// Fila de Vez — regras com login (Firebase Authentication) e perfis.
+// Perfis ficam em users/{uid} = { role: "store" | "admin" | "supervisao" | "logistica", storeId? }
+// users/* só é escrito pelo Console do Firebase ou por script com Admin SDK.
+// Tudo o que não está listado aqui fica bloqueado.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Lojas — qualquer um pode ler (necessário para o login),
-    // escrita apenas via Console do Firebase
+    // ── Funções de apoio ─────────────────────────────
+    function signedIn()   { return request.auth != null; }
+    function me()         { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasRole(r)   { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && me().role == r; }
+    function isAdmin()    { return hasRole("admin"); }
+    function isSup()      { return hasRole("supervisao"); }
+    function isLog()      { return hasRole("logistica"); }
+    function isStaff()    { return isAdmin() || isSup(); }
+    function isStore()    { return hasRole("store"); }
+    function ownStore(id) { return isStore() && me().storeId == id; }
+    // a loja só grava documentos com o próprio storeId
+    function writesOwnStore() { return isStore() && request.resource.data.storeId == me().storeId; }
+    function readsOwnStore()  { return isStore() && resource.data.storeId == me().storeId; }
+
+    // ── Perfis ───────────────────────────────────────
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // só o Admin cria perfil (ao criar loja nova pelo painel); ninguém altera o próprio perfil
+      allow create: if isAdmin() && request.resource.data.role == "store";
+      allow update, delete: if false;
+    }
+
+    // ── Lista pública só com nome (tela de login) ────
+    match /storesPublic/{storeId} {
+      allow read: if true;              // { name, active } — nada além disso
+      allow write: if isAdmin();
+    }
+
+    // ── Loja completa (equipe/roster). Sem PIN aqui. ──
     match /stores/{storeId} {
-      allow read: if true;
-      allow write: if false;
+      allow read: if ownStore(storeId) || isStaff() || isLog();
+      allow write: if isAdmin();
     }
 
-    // Dados do dia — leitura e escrita livres (app interno)
-    match /days/{dayId} {
-      allow read, write: if true;
+    // ── Dia em andamento ─────────────────────────────
+    match /sessions/{storeId} {
+      allow read, write: if ownStore(storeId) || isStaff();
+    }
+    match /demands/{storeId} {
+      allow read, write: if ownStore(storeId) || isStaff();
     }
 
-    // Config admin — leitura livre (necessário para validar login),
-    // escrita apenas via Console do Firebase
-    match /config/{docId} {
-      allow read: if true;
-      allow write: if false;
+    // ── Histórico: loja cria e fecha o dia, não apaga ─
+    match /history/{storeId}/days/{dayId} {
+      allow read: if ownStore(storeId) || isStaff();
+      allow create, update: if ownStore(storeId) || isAdmin();
+      allow delete: if isAdmin();
     }
+
+    // ── Reservas (têm nome e telefone de cliente) ────
+    match /reservations/{rid} {
+      allow read: if isStaff() || isLog() || readsOwnStore();
+      allow create: if isStaff() || writesOwnStore();
+      allow update: if isStaff() || (readsOwnStore() && writesOwnStore());
+      allow delete: if isAdmin();
+    }
+
+    // ── Clientes (dado pessoal: LGPD) ────────────────
+    match /customers/{phone} {
+      allow read: if isStaff();
+      allow create, update: if isStaff() || isStore();
+      allow delete: if isAdmin();
+    }
+
+    // ── Pedidos de logística ─────────────────────────
+    match /logistics/{id} {
+      allow read: if isStaff() || isLog() || readsOwnStore();
+      allow create: if isStaff() || writesOwnStore();
+      allow update: if isStaff() || isLog();
+      allow delete: if isAdmin();
+    }
+
+    // ── Painel de gestão ─────────────────────────────
+    match /painel/{docId} {
+      allow read, write: if isStaff();
+    }
+
+    // ── Configurações ────────────────────────────────
+    match /config/tarefasFixas {
+      allow read: if signedIn();
+      allow write: if isStaff();
+    }
+    // Enquanto o envio aos webhooks sair do navegador, a loja precisa ler.
+    // Fase 3 move o token para o servidor e isto vira isAdmin().
+    match /config/integracoes {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+    // config/admin, config/supervisao e config/logistica (PINs antigos):
+    // bloqueados. Apagar os documentos depois da migração.
   }
 }
